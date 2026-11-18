@@ -36,8 +36,10 @@
 
 #include <dlfcn.h>
 #include <sstream>
+#include <map>
 
 #include <C2PlatformSupport.h>
+#include <util/C2InterfaceUtils.h>
 #if !defined(ANDROID)
 #include <C2AllocatorGBM.h>
 #endif // !ANDROID
@@ -126,11 +128,13 @@ std::shared_ptr<C2LinearBlock> C2LinearMemory::Fetch(uint32_t size) {
   return block;
 }
 
-C2Module::C2Module (std::shared_ptr<C2Component>& component, C2ModeType mode)
+C2Module::C2Module (std::shared_ptr<C2Component>& component, C2ModeType mode,
+                    std::shared_ptr<C2ParamReflector>& reflector)
     : component_(component),
       state_(State::kCreated),
       mode_(mode),
-      notifier_(nullptr) {
+      notifier_(nullptr),
+      reflector_(reflector) {
 
   // Get local pointer to the underlying component interface.
   interface_ = std::shared_ptr<C2ComponentInterface>(component_->intf());
@@ -138,7 +142,8 @@ C2Module::C2Module (std::shared_ptr<C2Component>& component, C2ModeType mode)
 
 C2Module::~C2Module () { }
 
-c2_status_t C2Module::Initialize(std::shared_ptr<IC2Notifier>& notifier) {
+c2_status_t C2Module::Initialize(std::shared_ptr<IC2Notifier>& notifier,
+    C2Module::PoolType pool_type) {
 
   std::lock_guard<std::mutex> lk(lock_);
   auto listener = std::make_shared<C2Listener> (this);
@@ -154,24 +159,89 @@ c2_status_t C2Module::Initialize(std::shared_ptr<IC2Notifier>& notifier) {
         "Invalid notifier argument!");
   }
 
+  param_descriptors_.clear();
+
+  std::vector<std::shared_ptr<C2ParamDescriptor>> descriptors;
+  status = interface_->querySupportedParams_nb(&descriptors);
+
+  if (status != C2_OK) {
+    throw Exception("Component[", interface_->getName().c_str(), "]: "
+        "Failed to query supported parameters, error ", status, "!");
+  }
+
+  for (const auto& descriptor : descriptors) {
+    if (descriptor->isReadOnly())
+      continue;
+
+    if (descriptor->index() & C2Param::CoreIndex::IS_REQUEST_FLAG)
+      continue;
+
+    std::string name = descriptor->name();
+
+    if (descriptor->index().isVendor())
+      name = "vendor." + name;
+
+    param_descriptors_.emplace(name, descriptor);
+  }
+
   notifier_ = notifier;
   state_ = State::kIdle;
 
 #if (CODEC2_CONFIG_VERSION_MAJOR == 2)
-  if (mode_ != C2ModeType::kVideoDecode && mode_ != C2ModeType::kVideoEncode) {
-    // Output buffer pool for audio is not properly supported.
-    return C2_OK;
+  C2Allocator::id_t pool_id;
+  bool is_graphic_pool = false;
+
+  // Default pool type option
+  switch (mode_) {
+    case C2ModeType::kVideoEncode:
+      pool_id = C2AllocatorStore::LINEAR_NON_CONTIGUOUS;
+      is_graphic_pool = false;
+      break;
+    case C2ModeType::kVideoDecode:
+      pool_id = C2AllocatorStore::GRAPHIC_NON_CONTIGUOUS;
+      is_graphic_pool = true;
+      break;
+    case C2ModeType::kAudioEncode:
+    case C2ModeType::kAudioDecode:
+      // Output buffer pool for audio is not properly supported.
+    default:
+      return C2_OK;
+  }
+  std::shared_ptr<C2BlockPool> pool;
+
+  // Update pool type via input
+  switch (pool_type) {
+    case C2Module::PoolType::kUnspecified:
+      break;
+    case C2Module::PoolType::kDefaultLinear:
+      pool_id = C2AllocatorStore::DEFAULT_LINEAR;
+      is_graphic_pool = false;
+      break;
+    case C2Module::PoolType::kDefaultGraphic:
+      pool_id = C2AllocatorStore::DEFAULT_GRAPHIC;
+      is_graphic_pool = true;
+      break;
+    case C2Module::PoolType::kLinearContiguous:
+      pool_id = C2AllocatorStore::LINEAR_CONTIGUOUS;
+      is_graphic_pool = false;
+      break;
+    case C2Module::PoolType::kLinearNonContiguous:
+      pool_id = C2AllocatorStore::LINEAR_NON_CONTIGUOUS;
+      is_graphic_pool = false;
+      break;
+    case C2Module::PoolType::kGraphicContiguous:
+      pool_id = C2AllocatorStore::GRAPHIC_CONTIGUOUS;
+      is_graphic_pool = true;
+      break;
+    case C2Module::PoolType::kGraphicNonContiguous:
+      pool_id = C2AllocatorStore::GRAPHIC_NON_CONTIGUOUS;
+      is_graphic_pool = true;
+      break;
+    default:
+      break;
   }
 
-  // Create output graphic/linear pool for buffer circulation.
-  ::android::C2PlatformAllocatorStore::id_t type =
-      C2AllocatorStore::GRAPHIC_NON_CONTIGUOUS;
-
-  if (mode_ == C2ModeType::kVideoEncode)
-    type = C2AllocatorStore::LINEAR_NON_CONTIGUOUS;
-
-  std::shared_ptr<C2BlockPool> pool;
-  status = ::android::CreateCodec2BlockPool(type, component_, &pool);
+  status = ::android::CreateCodec2BlockPool(pool_id, component_, &pool);
 
   if (status != C2_OK) {
     throw Exception("Component[", interface_->getName().c_str(), "]: "
@@ -179,7 +249,7 @@ c2_status_t C2Module::Initialize(std::shared_ptr<IC2Notifier>& notifier) {
   }
 
   C2BlockPool::local_id_t id;
-  if (mode_ == C2ModeType::kVideoDecode) {
+  if (is_graphic_pool) {
     graphic_mem_ = std::make_shared<C2GraphicMemory>(pool);
     id = graphic_mem_->GetLocalId();
   } else {
@@ -246,12 +316,16 @@ std::shared_ptr<C2LinearMemory> C2Module::GetLinearMemory() {
 }
 
 #if defined(ENABLE_AUDIO_PLUGINS)
+#if (CODEC2_CONFIG_VERSION_MAJOR == 2 && CODEC2_CONFIG_VERSION_MINOR >= 3)
+std::shared_ptr<qc2audio::QC2LinearBufferPool>
+#else
 std::shared_ptr<qc2audio::QC2BufferCirclePools>
-C2Module::GetLinearCirclePool(uint32_t size) {
+#endif // (CODEC2_CONFIG_VERSION_MAJOR == 2 && CODEC2_CONFIG_VERSION_MINOR >= 3)
+C2Module::GetLinearBufferPool(uint32_t size) {
 
   std::lock_guard<std::mutex> lk(lock_);
 
-  if (!linear_circle_pool_) {
+  if (!linear_buffer_pool_) {
     std::shared_ptr<C2BlockPool> pool;
 
     auto status = ::android::GetCodec2BlockPool(
@@ -262,17 +336,27 @@ C2Module::GetLinearCirclePool(uint32_t size) {
           "Unable to get linear block pool, error: ", status, "!");
     }
 
+#if (CODEC2_CONFIG_VERSION_MAJOR == 2 && CODEC2_CONFIG_VERSION_MINOR >= 3)
+    linear_buffer_pool_ =
+        std::make_shared<qc2audio::QC2LinearBufferPool>(pool,
+        C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE);
+#else
     std::shared_ptr<qc2audio::QC2LinearBufferPool> linear_pool =
         std::make_unique<qc2audio::QC2LinearBufferPool>(pool,
         C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE);
     linear_pool->setBufferSize(size);
 
-    linear_circle_pool_ =
+    linear_buffer_pool_ =
         std::make_shared<qc2audio::QC2BufferCirclePools>(
         MAX_CIRCLE_POOL_BUFS, linear_pool);
+#endif // (CODEC2_CONFIG_VERSION_MAJOR == 2 && CODEC2_CONFIG_VERSION_MINOR >= 3)
   }
 
-  return linear_circle_pool_;
+#if (CODEC2_CONFIG_VERSION_MAJOR == 2 && CODEC2_CONFIG_VERSION_MINOR >= 3)
+  linear_buffer_pool_->setBufferSize(size);
+#endif
+
+  return linear_buffer_pool_;
 }
 #endif //ENABLE_AUDIO_PLUGINS
 
@@ -300,6 +384,89 @@ c2_status_t C2Module::SetParam(std::unique_ptr<C2Param>& param) {
   }
 
   return C2_OK;
+}
+
+c2_status_t C2Module::UpdateParam(const std::string& name,
+    const std::map<std::string, std::any>& payload) {
+
+  auto descriptor = param_descriptors_.find(name);
+  if (descriptor == param_descriptors_.end()) {
+    throw Exception("Component[", interface_->getName().c_str(), "]: "
+        "Unsupported parameter: ", name.c_str(), "!");
+  }
+
+  std::unique_ptr<C2Param> param = QueryParam(descriptor->second->index());
+
+  std::map<std::string, C2FieldUtils::Info> fields;
+
+  for (const C2FieldUtils::Info& info : C2FieldUtils::enumerateFields(*param, reflector_)) {
+    if (info.type() & C2FieldDescriptor::STRUCT_FLAG)
+      continue;
+
+    std::string path = info.name();
+    bool nested_flex = false;
+
+    for (C2FieldUtils::Info parent = info.parent(); parent; parent = parent.parent()) {
+      nested_flex |= parent.isFlexible();
+      path = parent.name() + "." + path;
+    }
+
+    // Info shares its state with the enumerateFields() iterator, which is
+    // modified in place on increment. enumerateCousins() with level 0 returns
+    // a deep copy of the field alone.
+    if (!nested_flex)
+      fields.emplace(path, *C2FieldUtils::enumerateCousins(info, 0).begin());
+  }
+
+  for (const auto& [key, val] : payload) {
+    auto field = fields.find(key);
+    if (field == fields.end()) {
+      throw Exception("Component[", interface_->getName().c_str(), "]: "
+          "Parameter[", name.c_str(), "]: Invalid field: ", key.c_str(), "!");
+    }
+
+    const C2FieldUtils::Info& info = field->second;
+
+    std::vector<uint8_t> value;
+
+    if (!AnyToBytes(val, info.type(), info.size(), value)) {
+      throw Exception("Component[", interface_->getName().c_str(), "]: "
+          "Parameter[", name.c_str(), "]: Invalid value for field: ",
+          key.c_str(), "!");
+    }
+
+    size_t count = value.size() / info.size();
+
+    if (info.isFlexible() && (count != info.extent())) {
+      size_t size = param->size() - info.arraySize() + value.size();
+
+      if (size > std::numeric_limits<uint32_t>::max()) {
+        throw Exception("Component[", interface_->getName().c_str(), "]: "
+            "Parameter[", name.c_str(), "]: Value too large for field: ",
+            key.c_str(), "!");
+      }
+
+      param = AllocParam(param->index(), size, param.get());
+      if (param == nullptr) {
+        throw Exception("Component[", interface_->getName().c_str(), "]: "
+            "Parameter[", name.c_str(), "]: Failed to allocate parameter!");
+      }
+    } else if (count > info.extent()) {
+      throw Exception("Component[", interface_->getName().c_str(), "]: "
+          "Parameter[", name.c_str(), "]: Too many values for field: ",
+          key.c_str(), "!");
+    }
+
+    uint8_t *dst = reinterpret_cast<uint8_t*>(param.get()) + info.arrayOffset();
+
+    if (info.type() == C2FieldDescriptor::STRING)
+      memset(dst, 0, info.isFlexible() ? value.size() : info.arraySize());
+
+    if (!value.empty())
+      memcpy(dst, value.data(), value.size());
+  }
+
+  return SetParam(param);
 }
 
 c2_status_t C2Module::Start() {
@@ -495,6 +662,125 @@ void C2Module::HandleError(uint32_t error) {
   notifier_->EventHandler(C2EventType::kError, &error);
 }
 
+bool C2Module::AnyToBytes(const std::any& value, C2FieldDescriptor::type_t type,
+    uint32_t size, std::vector<uint8_t>& bytes) {
+
+  if (size == 0)
+    return false;
+
+  switch (type) {
+    case C2FieldDescriptor::STRING: {
+      auto v = std::any_cast<std::string>(&value);
+      if (size != 1 || v == nullptr)
+        return false;
+
+      bytes.assign(v->begin(), v->end());
+
+      if (bytes.empty() || bytes.back() != 0)
+        bytes.push_back(0);
+
+      return true;
+    }
+    case C2FieldDescriptor::BLOB: {
+      auto v = std::any_cast<std::vector<uint8_t>>(&value);
+      if (size != 1 || v == nullptr)
+        return false;
+
+      bytes = *v;
+      return true;
+    }
+    case C2FieldDescriptor::FLOAT: {
+      auto v = std::any_cast<float>(&value);
+      if (size != sizeof(float) || v == nullptr)
+        return false;
+
+      bytes.resize(size);
+      memcpy(bytes.data(), v, size);
+      return true;
+    }
+    default:
+      break;
+  }
+
+  // Integer types: read the std::any as a 64-bit value, then range check
+  // and narrow it to the native type.
+  int64_t integer;
+
+  if (auto v = std::any_cast<int32_t>(&value))
+    integer = *v;
+  else if (auto v = std::any_cast<uint32_t>(&value))
+    integer = *v;
+  else if (auto v = std::any_cast<int64_t>(&value))
+    integer = *v;
+  else if (auto v = std::any_cast<uint64_t>(&value))
+    integer = static_cast<int64_t>(*v);
+  else
+    return false;
+
+  auto write = [&](auto tag) -> bool {
+    using T = decltype(tag);
+
+    if (size != sizeof(T) ||
+        integer < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+        integer > static_cast<int64_t>(std::numeric_limits<T>::max()))
+      return false;
+
+    T native = static_cast<T>(integer);
+    bytes.resize(size);
+    memcpy(bytes.data(), &native, sizeof(native));
+    return true;
+  };
+
+  switch (type) {
+    case C2FieldDescriptor::INT32:
+      return write(int32_t{});
+    case C2FieldDescriptor::UINT32:
+    case C2FieldDescriptor::CNTR32:
+      return write(uint32_t{});
+    case C2FieldDescriptor::INT64:
+      return write(int64_t{});
+    case C2FieldDescriptor::UINT64:
+    case C2FieldDescriptor::CNTR64:
+      return write(uint64_t{});
+    default:
+      return false;
+  }
+}
+
+std::unique_ptr<C2Param> C2Module::AllocParam(C2Param::Index index,
+    uint32_t size, const C2Param* source) {
+
+  if (size < sizeof (C2Param)) {
+    return nullptr;
+  }
+
+  void *memory = ::operator new (size, std::nothrow);
+  if (memory == nullptr) {
+    return nullptr;
+  }
+
+  memset (memory, 0, size);
+
+  const uint32_t header[2] = { size, static_cast<uint32_t>(index) };
+  memcpy (memory, header, sizeof (header));
+
+  if ((source != nullptr) && (source->size () > sizeof (C2Param))) {
+    uint32_t payload = std::min (
+        static_cast<uint32_t>(source->size ()), size) - sizeof (C2Param);
+
+    memcpy (reinterpret_cast<uint8_t*>(memory) + sizeof (C2Param),
+        reinterpret_cast<const uint8_t*>(source) + sizeof (C2Param), payload);
+  }
+
+  C2Param *param = C2Param::From (memory, size);
+  if (param == nullptr) {
+    ::operator delete (memory);
+    return nullptr;
+  }
+
+  return std::unique_ptr<C2Param> (param);
+}
+
 C2Module* C2Factory::GetModule(std::string name, C2ModeType mode) {
 
   std::lock_guard<std::mutex> lk(C2Factory::lock_);
@@ -544,11 +830,17 @@ C2Module* C2Factory::GetModule(std::string name, C2ModeType mode) {
     }
   }
 
-  // Fetch an instance of the Codec2 store.
+  // Fetch an instance of the Codec2 store, and its parameter reflector, which
+  // describes the parameters of the components created from that store.
   std::shared_ptr<C2ComponentStore> store =
       is_audio ? factory_audio_->getInstance() : factory_video_->getInstance();
   if (!store) {
     throw std::runtime_error("Unable to get Codec2 Store!");
+  }
+
+  std::shared_ptr<C2ParamReflector> reflector = store->getParamReflector();
+  if (!reflector) {
+    throw std::runtime_error("Unable to get Codec2 Parameter Reflector!");
   }
 
   // Create Codec2 component with the given name.
@@ -560,5 +852,5 @@ C2Module* C2Factory::GetModule(std::string name, C2ModeType mode) {
         "', error: ", status, " !");
   }
 
-  return new C2Module(component, mode);
+  return new C2Module(component, mode, reflector);
 }
