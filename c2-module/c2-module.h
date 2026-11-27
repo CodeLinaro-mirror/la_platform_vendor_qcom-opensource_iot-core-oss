@@ -40,8 +40,12 @@
 #include <mutex>
 #include <condition_variable>
 #include <queue>
+#include <map>
+#include <unordered_map>
 #include <exception>
 #include <tuple>
+#include <any>
+#include <utility>
 
 #include <C2Config.h>
 #include <C2Component.h>
@@ -122,6 +126,9 @@ enum class C2EventType : uint32_t {
   kDrop
 };
 
+using C2ParamDescriptorList =
+    std::unordered_map<std::string, std::shared_ptr<C2ParamDescriptor>>;
+
 /** IC2Notifier
  *
  * Interface class used by the module for informing when an event occurs or
@@ -191,7 +198,8 @@ class C2Module {
     kGraphicNonContiguous,
   };
 
-  C2Module(std::shared_ptr<C2Component>& component, C2ModeType mode);
+  C2Module(std::shared_ptr<C2Component>& component, C2ModeType mode,
+           std::shared_ptr<C2ParamReflector>& reflector);
   ~C2Module();
 
   c2_status_t Initialize(std::shared_ptr<IC2Notifier>& notifier,
@@ -212,6 +220,9 @@ class C2Module {
   std::unique_ptr<C2Param> QueryParam(C2Param::Index index);
   c2_status_t SetParam(std::unique_ptr<C2Param>& param);
 
+  c2_status_t UpdateParam(const std::string& name,
+                          const std::map<std::string, std::any>& payload);
+
   c2_status_t Start();
   c2_status_t Stop();
 
@@ -228,6 +239,13 @@ class C2Module {
   void HandleError(uint32_t error);
 
  private:
+  static bool AnyToBytes(const std::any& value, C2FieldDescriptor::type_t type,
+                         uint32_t size, std::vector<uint8_t>& bytes);
+
+  static std::unique_ptr<C2Param> AllocParam(C2Param::Index index,
+                                             uint32_t size,
+                                             const C2Param* source);
+
   enum class State : uint32_t {
     kCreated,
     kIdle,
@@ -254,6 +272,9 @@ class C2Module {
   C2ModeType                                      mode_;
 
   std::mutex                            lock_;
+
+  std::shared_ptr<C2ParamReflector>     reflector_;
+  C2ParamDescriptorList                 param_descriptors_;
 };
 
 // TODO Can be made part of the C2Module
